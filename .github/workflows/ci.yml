@@ -11,6 +11,18 @@ name: CI
 # runner 由 ubuntu-latest pin 为 ubuntu-24.04——2026-10-19 起 ubuntu-latest 切 Ubuntu 26（GitHub
 # runner-images 公告），本仓有 CI-only 时序红前科（G9、413×2），换代必须显式提交：
 # 先 dispatch 本 workflow 验证全绿，再改 pin。
+#
+# 2026-12-01 nightly 红（run 46604135532）的复盘与本轮修法：
+#   现象：regression 档 355 测全绿（fail=0 error=0），却因 `mvnw test` 退出码 1 判红。
+#   根因：解析 `maven-jar-plugin:3.5.1`（11-01 dependabot 升级引入）时中央仓库返回
+#         **HTTP 429**。该制品不在缓存里 ⇒ 每晚都要临时拉一次 ⇒ 撞上限流即红。
+#         缓存为何一直缺它：`setup-java` 的 `cache: maven` 用 pom 哈希做 key，
+#         **命中后 actions/cache 永不重写**，11-01 建的那份快照被永久固化；
+#         此后新增的插件只能每次现拉。
+#   修法：① 所有 mvn 调用改走 `mvn-retry.sh`——只对"远端仓库瞬时故障"重试并留痕，
+#         真实失败与 404 一律不重试（门禁语义不变）；
+#         ② m2 缓存改为显式 actions/cache 且**只有 regression（唯一跑全反应堆的档）写**，
+#         容器档与压测档只读恢复——杜绝"跑子集的档先跑完、把不完整快照固化"的结构性缺陷。
 
 on:
   push:
@@ -42,7 +54,19 @@ jobs:
         with:
           distribution: temurin
           java-version: '21'
-          cache: maven
+      # m2 缓存**唯一写入方**（见文件头 2026-12-01 复盘）。不用 setup-java 的 `cache: maven`：
+      # 它的 key 只有 pom 哈希、命中即永不重写，谁先跑完谁的内容就被固化——容器档只构建
+      # `-pl duo-sim-embedded -am`，先跑完会把缺 control 插件的快照写死，regression 只能夜夜现拉。
+      # 这里的 key 带 `v1` 段：需要人工作废一次缓存时改 v2 即可，不必等 pom 变化。
+      - name: m2 cache (read-write)
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.m2/repository
+            ~/.m2/wrapper
+          key: m2-v1-${{ runner.os }}-${{ hashFiles('**/pom.xml') }}
+          restore-keys: |
+            m2-v1-${{ runner.os }}-
       # M10 计划二：console-ui 前端（Node 仅构建期）。先 build 再 mvnw——
       # maven-resources 缺省不覆盖更新的目标文件，SPA 产物不会被占位页反冲。
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
@@ -63,7 +87,7 @@ jobs:
       # 无 Docker 档：显式关闭容器档（-Dduo.docker.enabled=false），保证「常规回归零 Docker 依赖」
       # 是**确定**的而不是「恰好这台机器没 Docker」
       - name: mvnw test
-        run: ./mvnw -B -Dduo.docker.enabled=false test
+        run: bash .github/scripts/mvn-retry.sh -B -Dduo.docker.enabled=false test
       - name: skip summary (must be visible)
         if: always()
         run: bash .github/scripts/skip-summary.sh
@@ -72,7 +96,7 @@ jobs:
       # 且「本仓依赖声明干净」与「测试全绿」是同一条纪律的两个面。
       # 只到 `verify`（跳过测试）——测试已在上一步跑过。
       - name: dependency gate (no unused/undeclared deps)
-        run: ./mvnw -B -Dduo.docker.enabled=false -Dquality -DskipTests verify
+        run: bash .github/scripts/mvn-retry.sh -B -Dduo.docker.enabled=false -Dquality -DskipTests verify
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
@@ -91,13 +115,23 @@ jobs:
         with:
           distribution: temurin
           java-version: '21'
-          cache: maven
+      # 本档只构建 `-pl duo-sim-embedded -am`（反应堆子集），**不写缓存**：只用 restore，
+      # 避免它跑完最早、把缺 control 插件的半截快照固化到共享 key 上（2026-12-01 复盘）。
+      - name: m2 cache (restore only)
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.m2/repository
+            ~/.m2/wrapper
+          key: m2-v1-${{ runner.os }}-${{ hashFiles('**/pom.xml') }}
+          restore-keys: |
+            m2-v1-${{ runner.os }}-
       - name: docker info
         run: docker info --format '{{.ServerVersion}}'
       # 容器档真实往返（ZookeeperContainerRegistryTest 4 条 + PostgresContainerStoreTest 6 条，M5 第 4 轮补）
       - name: container tests
         run: >-
-          ./mvnw -B -pl duo-sim-embedded -am test
+          bash .github/scripts/mvn-retry.sh -B -pl duo-sim-embedded -am test
           -Dtest='ZookeeperContainer*,PostgresContainerStoreTest' -Dsurefire.failIfNoSpecifiedTests=false
       # 有 Docker 时容器档**不许 skip**：skip>0 即门禁失败（T8「skip 可解释」）
       - name: assert container tests really ran
@@ -121,13 +155,22 @@ jobs:
         with:
           distribution: temurin
           java-version: '21'
-          cache: maven
+      # 只读恢复：缓存写入权收归 regression 一档（2026-12-01 复盘，见文件头）。
+      - name: m2 cache (restore only)
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.m2/repository
+            ~/.m2/wrapper
+          key: m2-v1-${{ runner.os }}-${{ hashFiles('**/pom.xml') }}
+          restore-keys: |
+            m2-v1-${{ runner.os }}-
       # 压测产物落 duo-sim-examples/build/scale/*.json（模块工作目录下；.gitignore 覆盖，
       # 故必须作为 artifact 留档 —— G8）。此前路径写的是仓库根的 build/scale/*.json——
       # 测试经 Path.of("build","scale",...) 相对路径写在**模块目录**，根路径永远收不到，
       # if-no-files-found: warn 让它静默空转（2026-09-25 立案：产物上传从未真正落盘过）。
       - name: scale tests
-        run: ./mvnw -B -Dduo.scale=true -Dduo.docker.enabled=false test
+        run: bash .github/scripts/mvn-retry.sh -B -Dduo.scale=true -Dduo.docker.enabled=false test
       - name: skip summary (must be visible)
         if: always()
         run: bash .github/scripts/skip-summary.sh
