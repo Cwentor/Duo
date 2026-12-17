@@ -194,7 +194,13 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: build image
-        run: docker build -t duo-sim:nightly .
+        # 中央仓库对 GitHub runner 共享出口 IP 会持续 429（2026-12-14 ~ 12-16 nightly 连续红，
+        # 容器内重试救不回来）。构建时经 build-arg 指定 Maven Central 的 Google 托管镜像，
+        # 只换下载入口，坐标/校验不变；Dockerfile 缺省不启用，本地直连中央仓库不受影响。
+        run: >-
+          docker build
+          --build-arg MAVEN_MIRROR_URL=https://maven-central.storage-download.googleapis.com/maven2/
+          -t duo-sim:nightly .
       - name: trivy scan (HIGH/CRITICAL, report-only)
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0（2026-10-31 ls-remote 实取；tag 对象 a9c7b0f 解引用即本 SHA）
         with:

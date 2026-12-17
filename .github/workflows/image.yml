@@ -44,7 +44,12 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: build image
-        run: docker build -t duo-sim:ci .
+        # 与 ci.yml supply-chain 同源：中央仓库对 runner 共享出口 IP 会持续 429，
+        # 构建时走 Maven Central 的 Google 托管镜像；Dockerfile 缺省不启用，本地构建不受影响。
+        run: >-
+          docker build
+          --build-arg MAVEN_MIRROR_URL=https://maven-central.storage-download.googleapis.com/maven2/
+          -t duo-sim:ci .
       - name: run container
         run: |
           docker rm -f duo || true
