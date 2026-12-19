@@ -236,6 +236,11 @@
                             <!-- ② JDBC 驱动：由 DriverManager 按 URL 反射加载，无 import。 -->
                             <ignoredUnusedDeclaredDependency>com.h2database:h2</ignoredUnusedDeclaredDependency>
                             <ignoredUnusedDeclaredDependency>org.postgresql:postgresql</ignoredUnusedDeclaredDependency>
+                            <!-- ⑥ fabric8 8.0.0 起 kubernetes-server-mock 不再经 servicecatalog-client
+                                 传递客户端实现：主代码只 import kubernetes-client-api 的接口（见下方
+                                 used-undeclared 豁免），kubernetes-client 是 mock server 的
+                                 createClient() 运行期加载的实现件，源码不直接 import。 -->
+                            <ignoredUnusedDeclaredDependency>io.fabric8:kubernetes-client</ignoredUnusedDeclaredDependency>
                             <!-- ⑤ embedded 显式钉住 jackson-annotations（版本走 jackson.annotations.version）：这条声明的作用是
                                  **版本仲裁**（把 docker-java 传递进来的 2.10.3 顶掉，2.17 才有 JsonKey），
                                  源码里确实没有 import，属于 POM 层面的约束而非编译期依赖。 -->
