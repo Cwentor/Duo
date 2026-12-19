@@ -40,7 +40,14 @@ COPY duo-sim-embedded/pom.xml duo-sim-embedded/
 COPY duo-sim-junit/pom.xml duo-sim-junit/
 COPY duo-sim-control/pom.xml duo-sim-control/
 COPY duo-sim-examples/pom.xml duo-sim-examples/
+# 预热是 best-effort（只拷 pom 时反应堆兄弟模块尚未构建，解析必然不全），故保留 `|| true`；
+# 但预热失败会在 ~/.m2 留下 `*.lastUpdated` 负缓存，下一层 RUN 见到它便直接判定
+# 「was not found during a previous attempt」并**拒绝重试**——一次瞬时网络故障
+# （如中央仓库 429 限流）就此被伪装成「插件前缀不存在」（2026-12-01 image.yml 实测踩中，
+# 报错是 `No plugin found for prefix 'dependency'`，真正原因藏在上一层的 WARNING 里）。
+# 故：预热照旧容错，但把负缓存清掉，让真正必须成功的打包层还有重试机会。
 RUN mvn -B -q dependency:go-offline || true
+RUN find /root/.m2/repository -name '*.lastUpdated' -delete 2>/dev/null || true
 COPY duo-sim-protocol duo-sim-protocol
 COPY duo-sim-kernel duo-sim-kernel
 COPY duo-sim-scenario duo-sim-scenario
@@ -55,8 +62,24 @@ COPY --from=frontend /src/duo-sim-control/target/classes/console duo-sim-control
 # 但 copy-dependencies 不含 examples **自身**的 artifact——SCHEDULER/REAL 档的
 # DemoSchedulerProvider 只在 examples jar 里（worker-crash-failover 模板依赖它），
 # 故再把全部模块 jar 显式拷入（实测缺失时 validate 报 no implementation registered for SCHEDULER/REAL）。
-RUN mvn -B -DskipTests package dependency:copy-dependencies -DoutputDirectory=/repo/libs \
-    && cp duo-sim-*/target/duo-sim-*.jar /repo/libs/
+# 打包层是**必须成功**的一步，故就地重试（容器内够不到 .github/scripts/mvn-retry.sh）。
+# 只对远端仓库瞬时故障重试：真编译错误不含这些特征串，第一次就 fail，不会拿重试掩盖。
+# 每次失败先清负缓存再退避——否则 Maven 会把「上次取不到」当成结论，重试也是空转。
+RUN set -u; \
+    for i in 1 2 3; do \
+        if mvn -B -DskipTests package dependency:copy-dependencies -DoutputDirectory=/repo/libs > /tmp/mvn.log 2>&1; then \
+            cat /tmp/mvn.log; \
+            break; \
+        fi; \
+        cat /tmp/mvn.log; \
+        if [ "$i" = 3 ] || ! grep -qE "No plugin found for prefix|was not found .* during a previous attempt|Could not transfer artifact|Could not resolve dependencies|HTTP Status: 429|HTTP Status: 50[0234]" /tmp/mvn.log; then \
+            exit 1; \
+        fi; \
+        echo "第 ${i} 次失败命中远端仓库瞬时故障（如 429 限流）；清理负缓存后重试"; \
+        find /root/.m2/repository -name '*.lastUpdated' -delete 2>/dev/null || true; \
+        sleep 15; \
+    done; \
+    cp duo-sim-*/target/duo-sim-*.jar /repo/libs/
 
 # ---- ③ 运行时 ----
 FROM eclipse-temurin:21-jre-jammy
