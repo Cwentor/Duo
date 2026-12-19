@@ -132,6 +132,9 @@ DS 侧配置适配（均在包内配置文件，**无源码改动**）：
 门禁不再是 squash 合入后的事后验证）；全部 job 带 `timeout-minutes`（regression/container/
 image/supply-chain 45、scale 120，审计 N4）。dependabot 五生态周更（maven / console-ui /
 architecture-ui / github-actions / docker——基础镜像浮动 tag 的升级 PR 兜底，审计 N1）。
+五生态各自把 minor+patch 分组为一个分支/PR（major 仍单独开 PR 人工评估）；仅 minor/patch 的
+Dependabot PR 由 `dependabot-auto-merge.yml` 开启 auto-merge（必需检查全绿且无冲突才合并，
+冲突/失败的 PR 留在打开状态人工处理）；合并后分支由 `delete_branch_on_merge` 自动删除。
 
 skip 汇总由 `.github/scripts/skip-summary.sh` 输出（`--fail-on-skip` 用于容器档门禁）。
 

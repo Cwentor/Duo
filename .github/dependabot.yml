@@ -9,12 +9,24 @@
 # 21→22、node 22→25 非 LTS）必须整链人工评估；maven / github-actions 不设 ignore，
 # major 仍以 PR 形式出现、由 PR 上的 CI 把关。基础镜像新鲜度由 nightly trivy（CVE）
 # 与人工排期兜底。
+# 分组与自动合并（2026-12-20）：
+#   - 五个更新源各自按「minor+patch」分组：同类更新合成一个分支/PR，major 仍单独开 PR 人工评估；
+#   - 仅 minor/patch 的 Dependabot PR 由 dependabot-auto-merge.yml 开启 auto-merge，
+#     必需检查（regression / container）全绿且无冲突才合并；冲突或失败的 PR 留在打开状态等人处理；
+#   - 合并后自动删分支由仓库设置 delete_branch_on_merge 负责。
 version: 2
 updates:
   - package-ecosystem: maven
     directory: /
     schedule:
       interval: weekly
+    groups:
+      maven-minor-patch:
+        patterns:
+          - "*"
+        update-types:
+          - "minor"
+          - "patch"
   - package-ecosystem: npm
     directory: /console-ui
     schedule:
@@ -23,6 +35,13 @@ updates:
       - dependency-name: "*"
         update-types:
           - "version-update:semver-major"
+    groups:
+      console-ui-minor-patch:
+        patterns:
+          - "*"
+        update-types:
+          - "minor"
+          - "patch"
   - package-ecosystem: npm
     directory: /architecture-ui
     schedule:
@@ -31,10 +50,24 @@ updates:
       - dependency-name: "*"
         update-types:
           - "version-update:semver-major"
+    groups:
+      architecture-ui-minor-patch:
+        patterns:
+          - "*"
+        update-types:
+          - "minor"
+          - "patch"
   - package-ecosystem: github-actions
     directory: /
     schedule:
       interval: weekly
+    groups:
+      github-actions-minor-patch:
+        patterns:
+          - "*"
+        update-types:
+          - "minor"
+          - "patch"
   # docker 生态（审计 N1）：Dockerfile 三个基础镜像均为浮动 tag（node:22-alpine /
   # maven:3.9-eclipse-temurin-21 / eclipse-temurin:21-jre-jammy），patch 漂移无感知——
   # 以升级 PR 补齐 L-6/A6 pin 纪律的覆盖面；digest 钉死更强但维护成本高，暂不采用。
@@ -48,3 +81,10 @@ updates:
       - dependency-name: "*"
         update-types:
           - "version-update:semver-major"
+    groups:
+      docker-minor-patch:
+        patterns:
+          - "*"
+        update-types:
+          - "minor"
+          - "patch"
