@@ -27,7 +27,7 @@ RUN npm run build
 # 在经代理/镜像源的受限网络下 distributionSha256Sum（A6 供应链校验，宿主侧实测通过）
 # 会因下载通道被改写而拒装——校验和的价值正是"宁可构建失败"，容器内因此直接用
 # 基础镜像钉死的 Maven（版本由镜像 tag 保证），宿主侧 wrapper 校验不受影响。
-FROM maven:3.9-eclipse-temurin-21 AS build
+FROM maven:3.10.2-eclipse-temurin-27 AS build
 # 可选的 Maven 镜像源。中央仓库对 GitHub 托管 runner 的共享出口 IP 会持续返回 HTTP 429
 # （2026-12-14 ~ 12-16 nightly supply-chain 连续红）：同一台 runner 出口 IP 在整轮构建
 # 期间都被限流，打包层就地重试 3 次也救不回来。CI 构建时经 --build-arg 传入镜像地址，
