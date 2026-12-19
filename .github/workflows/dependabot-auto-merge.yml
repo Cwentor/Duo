@@ -7,7 +7,10 @@
 #   minor/patch 分组）且 CI 全绿的 PR；major 单独 PR 与未分组的安全更新 PR 均不匹配，
 #   保持人工处理。
 #   冲突：PR 为 CONFLICTING、CI 失败或检查未过时不会合并，PR 留打开状态等人工 rebase/修复。
-#   合并方式：squash；分支由仓库设置 delete_branch_on_merge 自动清理。
+#   合并方式：squash；合并后显式删源分支，并由仓库设置 delete_branch_on_merge 兜底。
+#   注意：用 GITHUB_TOKEN 合并产生的 push 不会触发 push-only workflow（CI/image/architecture-pages），
+#   故合并成功后显式 dispatch 三者；CI 传 full=false，只补跑 regression+container，
+#   不误跑 scale/supply-chain 两档（手动 dispatch 缺省 full=true，行为不变）。
 name: dependabot-auto-merge
 
 on:
@@ -16,7 +19,7 @@ on:
     types: [completed]
 
 permissions:
-  actions: read
+  actions: write
   contents: write
   pull-requests: write
 
@@ -67,4 +70,17 @@ jobs:
             echo "::warning::PR #$pr has conflicts; leaving open for manual resolution"
             exit 0
           fi
-          gh pr merge --auto --squash "https://github.com/$REPO/pull/$pr"
+          url="https://github.com/$REPO/pull/$pr"
+          gh pr merge --squash "$url"
+          state=$(gh pr view "$url" --json state --jq .state)
+          if [ "$state" != "MERGED" ]; then
+            echo "::warning::PR #$pr not merged (state=$state); skip post-merge dispatch"
+            exit 0
+          fi
+          # 显式删源分支：delete_branch_on_merge 偶发未清干净时兜底
+          gh api -X DELETE "repos/$REPO/git/refs/heads/$branch" >/dev/null 2>&1 || true
+          # GITHUB_TOKEN 的合并 push 不触发 push-only workflow，补 dispatch 等价验证/部署
+          gh workflow run ci.yml --ref master -f full=false
+          for wf in image.yml architecture-pages.yml; do
+            gh workflow run "$wf" --ref master
+          done
