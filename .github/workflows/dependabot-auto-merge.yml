@@ -1,0 +1,50 @@
+# Dependabot 自动合并（2026-12-20）：只负责「低风险且无冲突」的路径。
+#   触发：pull_request_target（Dependabot PR 的 GITHUB_TOKEN 在 pull_request 下只读，
+#         且本 workflow 不 checkout/执行 PR 里的代码，只用 metadata 决定是否开启 auto-merge）。
+#   范围：minor/patch 才自动合并（update-type 为 semver-minor / semver-patch）；
+#         分组 PR 的 update-type 取组内最高级，含 major 的 PR 留给人工。
+#   生效条件：仓库开启 allow_auto_merge，且必需检查（regression / container）全绿、可合并；
+#             有冲突（CONFLICTING）时 auto-merge 不会执行，PR 保持打开等人工 rebase/修复。
+#   合并方式：squash；分支由仓库设置 delete_branch_on_merge 自动清理。
+name: dependabot-auto-merge
+
+on:
+  pull_request_target:
+    types: [opened, synchronize, reopened, ready_for_review]
+
+permissions:
+  contents: write
+  pull-requests: write
+
+concurrency:
+  group: dependabot-auto-merge-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  auto-merge:
+    if: >-
+      github.event.pull_request.user.login == 'dependabot[bot]' &&
+      github.event.pull_request.draft == false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      # 供应链纪律：第三方 action 同样 pin 到 commit SHA（v3.1.0）。
+      - name: fetch dependabot metadata
+        id: meta
+        uses: dependabot/fetch-metadata@25dd0e34f4fe68f24cc83900b1fe3fe149efef98 # v3.1.0
+        with:
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+      - name: enable auto-merge (minor/patch only)
+        if: >-
+          steps.meta.outputs.update-type == 'version-update:semver-minor' ||
+          steps.meta.outputs.update-type == 'version-update:semver-patch'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR_URL: ${{ github.event.pull_request.html_url }}
+        run: |
+          # synchronize/reopened 会重复触发；已开启时直接跳过，避免把 workflow 判红
+          if [ "$(gh pr view "$PR_URL" --json autoMergeRequest --jq '.autoMergeRequest != null')" = "true" ]; then
+            echo "auto-merge already enabled"
+            exit 0
+          fi
+          gh pr merge --auto --squash "$PR_URL"
