@@ -1,50 +1,70 @@
 # Dependabot 自动合并（2026-12-20）：只负责「低风险且无冲突」的路径。
-#   触发：pull_request_target（Dependabot PR 的 GITHUB_TOKEN 在 pull_request 下只读，
-#         且本 workflow 不 checkout/执行 PR 里的代码，只用 metadata 决定是否开启 auto-merge）。
-#   范围：minor/patch 才自动合并（update-type 为 semver-minor / semver-patch）；
-#         分组 PR 的 update-type 取组内最高级，含 major 的 PR 留给人工。
-#   生效条件：仓库开启 allow_auto_merge，且必需检查（regression / container）全绿、可合并；
-#             有冲突（CONFLICTING）时 auto-merge 不会执行，PR 保持打开等人工 rebase/修复。
+# 为什么用 workflow_run 而不是 pull_request_target：
+#   GitHub 自 2026-12-02 起在公开仓库默认阻止 pull_request_target 事件（未配置 Actions
+#   event policy 时 run 直接以 startup_failure 结束，无 job 无日志）。workflow_run 在默认
+#   分支上下文运行，带写权限，且本 workflow 不 checkout、不执行 PR 代码。
+#   范围：只处理 Dependabot 分组分支（分支名含 -minor-patch，对应 dependabot.yml 的五个
+#   minor/patch 分组）且 CI 全绿的 PR；major 单独 PR 与未分组的安全更新 PR 均不匹配，
+#   保持人工处理。
+#   冲突：PR 为 CONFLICTING、CI 失败或检查未过时不会合并，PR 留打开状态等人工 rebase/修复。
 #   合并方式：squash；分支由仓库设置 delete_branch_on_merge 自动清理。
 name: dependabot-auto-merge
 
 on:
-  pull_request_target:
-    types: [opened, synchronize, reopened, ready_for_review]
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
 
 permissions:
+  actions: read
   contents: write
   pull-requests: write
 
 concurrency:
-  group: dependabot-auto-merge-${{ github.event.pull_request.number }}
+  group: dependabot-auto-merge-${{ github.event.workflow_run.id }}
   cancel-in-progress: true
 
 jobs:
   auto-merge:
     if: >-
-      github.event.pull_request.user.login == 'dependabot[bot]' &&
-      github.event.pull_request.draft == false
+      github.event.workflow_run.event == 'pull_request' &&
+      github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.head_repository.full_name == github.repository
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
-      # 供应链纪律：第三方 action 同样 pin 到 commit SHA（v3.1.0）。
-      - name: fetch dependabot metadata
-        id: meta
-        uses: dependabot/fetch-metadata@25dd0e34f4fe68f24cc83900b1fe3fe149efef98 # v3.1.0
-        with:
-          github-token: ${{ secrets.GITHUB_TOKEN }}
-      - name: enable auto-merge (minor/patch only)
-        if: >-
-          steps.meta.outputs.update-type == 'version-update:semver-minor' ||
-          steps.meta.outputs.update-type == 'version-update:semver-patch'
+      - name: enable auto-merge for grouped minor/patch dependabot PRs
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          PR_URL: ${{ github.event.pull_request.html_url }}
+          REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
         run: |
-          # synchronize/reopened 会重复触发；已开启时直接跳过，避免把 workflow 判红
-          if [ "$(gh pr view "$PR_URL" --json autoMergeRequest --jq '.autoMergeRequest != null')" = "true" ]; then
-            echo "auto-merge already enabled"
+          pr=$(gh api "repos/$REPO/actions/runs/$RUN_ID" --jq '.pull_requests[0].number // empty')
+          if [ -z "$pr" ]; then
+            echo "no pull request associated with run $RUN_ID"
             exit 0
           fi
-          gh pr merge --auto --squash "$PR_URL"
+          read -r author branch mergeable auto < <(
+            gh api "repos/$REPO/pulls/$pr" \
+              --jq '[.user.login, .head.ref, (.mergeable | tostring), (.autoMergeRequest != null | tostring)] | @tsv'
+          )
+          if [ "$author" != "dependabot[bot]" ]; then
+            echo "PR #$pr author is $author, not dependabot[bot]; skip"
+            exit 0
+          fi
+          case "$branch" in
+            *-minor-patch*) ;;
+            *)
+              echo "PR #$pr branch $branch is not a grouped minor/patch branch; skip"
+              exit 0
+              ;;
+          esac
+          if [ "$auto" = "true" ]; then
+            echo "auto-merge already enabled for PR #$pr"
+            exit 0
+          fi
+          if [ "$mergeable" = "false" ]; then
+            echo "::warning::PR #$pr has conflicts; leaving open for manual resolution"
+            exit 0
+          fi
+          gh pr merge --auto --squash "https://github.com/$REPO/pull/$pr"
