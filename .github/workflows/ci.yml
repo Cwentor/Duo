@@ -32,6 +32,12 @@ on:
     branches: [master, main, dev, 'review/**', 'feat/**']
   pull_request:
   workflow_dispatch:
+    inputs:
+      full:
+        description: "run nightly scale + supply-chain tiers"
+        type: choice
+        options: ["true", "false"]
+        default: "true"
   schedule:
     # nightly 压测（UTC 18:00 = 次日 02:00 CST）
     - cron: '0 18 * * *'
@@ -146,7 +152,10 @@ jobs:
 
   scale:
     name: scale (nightly / manual)
-    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    # workflow_dispatch(full=false) 是 Dependabot 自动合并后的补跑，只跑常规 regression+container
+    if: >-
+      github.event_name == 'schedule' ||
+      (github.event_name == 'workflow_dispatch' && inputs.full != 'false')
     runs-on: ubuntu-24.04
     timeout-minutes: 120   # 压测留余量（N4；regression/container 为 45）
     steps:
@@ -184,7 +193,10 @@ jobs:
 
   supply-chain:
     name: supply chain (nightly image scan)
-    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    # 同 scale：Dependabot 自动合并后的补跑只跑 regression + container，不拖入 nightly 扫描
+    if: >-
+      github.event_name == 'schedule' ||
+      (github.event_name == 'workflow_dispatch' && inputs.full != 'false')
     runs-on: ubuntu-24.04
     timeout-minutes: 45   # 缺省 360 分钟挂死面收口（审计 N4）
     # 2026-10-31 审计 P2-2：依赖门禁（-Dquality）只查 unused/undeclared，不查 CVE。
