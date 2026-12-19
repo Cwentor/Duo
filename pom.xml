@@ -45,14 +45,14 @@
         <release.skipAttachments>true</release.skipAttachments>
         <maven.compiler.release>21</maven.compiler.release>
         <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
-        <jackson.version>2.22.0</jackson.version>
+        <jackson.version>2.23.1</jackson.version>
         <!-- jackson-annotations 的版本号与 core/databind 不同步（2.22，不带补丁段；
              core/databind 是 2.22.0），单独管理，避免一次升级把三者写成同一个不存在的坐标 -->
-        <jackson.annotations.version>2.22</jackson.annotations.version>
+        <jackson.annotations.version>2.23</jackson.annotations.version>
         <snakeyaml.version>2.7</snakeyaml.version>
         <junit.version>6.1.3</junit.version>
         <slf4j.version>2.0.20</slf4j.version>
-        <logback.version>1.6.6</logback.version>
+        <logback.version>1.6.8</logback.version>
         <curator.version>5.9.0</curator.version>
     </properties>
 
@@ -317,7 +317,7 @@
                 <plugin>
                     <groupId>org.apache.maven.plugins</groupId>
                     <artifactId>maven-surefire-plugin</artifactId>
-                    <version>3.6.1</version>
+                    <version>3.7.0</version>
                     <configuration>
                         <!-- Windows 多盘符（D: 项目 + C: .m2）下 surefire 的
                              Manifest-JAR 类路径检查会拒绝发现测试；按官方提示禁用 -->
