@@ -201,6 +201,39 @@ class VirtualRegistryTest {
     }
 
     @Test
+    void staleFlapTimerDoesNotClearNewerFlap() throws Exception {
+        var r = newRegistry();
+        var addr = FaultAction.ComponentAddress.of(new ComponentId("zk"));
+        // 第一代 flap 带 120ms 定时 clear，但很快被 restart 打断
+        r.inject(new FaultAction(FaultAction.REGISTRY_FLAP, addr, Map.of(), 120L));
+        r.restart();
+        assertFalse(r.isFlapping());
+        // 第二代 flap 持续 5s；旧定时器到期时不得把这一代提前清掉
+        r.inject(new FaultAction(FaultAction.REGISTRY_FLAP, addr, Map.of(), 5_000L));
+        assertTrue(r.isFlapping());
+        Thread.sleep(350);
+        assertTrue(r.isFlapping(), "expired timer from previous flap generation must be ignored");
+        r.stop(StopMode.GRACEFUL);
+        assertFalse(r.isFlapping());
+    }
+
+    @Test
+    void clearWithUnsupportedActionIsRejectedAndKeepsFlap() {
+        var r = newRegistry();
+        var addr = FaultAction.ComponentAddress.of(new ComponentId("zk"));
+        var flap = new FaultAction(FaultAction.REGISTRY_FLAP, addr, Map.of(), null);
+        r.inject(flap);
+        assertTrue(r.isFlapping());
+
+        var crash = new FaultAction(FaultAction.CRASH, addr, Map.of(), null);
+        assertThrows(UnsupportedOperationException.class, () -> r.clear(crash));
+        assertTrue(r.isFlapping(), "unsupported clear action must not dismiss an active flap");
+
+        r.clear(flap);
+        assertFalse(r.isFlapping());
+    }
+
+    @Test
     void unsupportedFaultRejected() {
         var r = newRegistry();
         assertThrows(UnsupportedOperationException.class,

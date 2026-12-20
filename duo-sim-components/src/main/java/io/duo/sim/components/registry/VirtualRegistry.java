@@ -19,6 +19,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Consumer;
 
@@ -57,13 +58,12 @@ public final class VirtualRegistry implements VirtualComponent, RegistryContract
     private final Map<String, String> endpointSnapshot = new ConcurrentHashMap<>();
     /** 系统会话：承载 registerEndpoint 写入的端点节点。 */
     private volatile RegistrySession systemSession;
-    /** flap 内部计时器（§7.2 duration 自动 clear；场景引擎 clear 亦可）。 */
-    private final ScheduledExecutorService flapTicker =
-            Executors.newSingleThreadScheduledExecutor(r -> {
-                Thread t = new Thread(r, "duo-registry-flap");
-                t.setDaemon(true);
-                return t;
-            });
+    /** flap 内部计时器（§7.2 duration 自动 clear；场景引擎 clear 亦可）。懒创建，clear/stop/restart 即关闭。 */
+    private ScheduledExecutorService flapTicker;
+    /** 当前挂起的自动 clear 任务：clear/stop/restart 时取消，避免旧 flap 的定时器跨代清掉新 flap。 */
+    private ScheduledFuture<?> flapClearFuture;
+    /** flap 代次：每次 inject/clear/stop/restart 递增；定时任务只在代次未变时生效。 */
+    private long flapGeneration;
 
     @Override
     public ComponentId id() {
@@ -77,22 +77,29 @@ public final class VirtualRegistry implements VirtualComponent, RegistryContract
     }
 
     @Override
-    public void start() {
+    public synchronized void start() {
         running = true;
         flapping = false;
+        flapGeneration++;
+        cancelFlapTimer();
         systemSession = openSession("__system__");
         fire(Event.sim("sim.registry-started", id.value(), Map.of()));
     }
 
     @Override
-    public void stop(StopMode mode) {
+    public synchronized void stop(StopMode mode) {
         running = false;
+        flapping = false;
+        flapGeneration++;
+        cancelFlapTimer();
         fire(Event.sim(mode == StopMode.CRASH ? "sim.registry-crashed" : "sim.registry-stopped",
                 id.value(), Map.of("mode", mode.name())));
     }
 
     @Override
-    public void restart() {
+    public synchronized void restart() {
+        flapGeneration++;
+        cancelFlapTimer();
         nodes.clear();
         sessionPaths.clear();
         watchers.clear();
@@ -161,7 +168,7 @@ public final class VirtualRegistry implements VirtualComponent, RegistryContract
     // ---- FaultInjectable（T18：registry-flap）----
 
     @Override
-    public void inject(FaultAction action) {
+    public synchronized void inject(FaultAction action) {
         requireRunning();
         if (!FaultAction.REGISTRY_FLAP.equals(action.type())) {
             throw new UnsupportedOperationException("unsupported fault: " + action.type());
@@ -170,6 +177,7 @@ public final class VirtualRegistry implements VirtualComponent, RegistryContract
             return; // 已在闪断中（幂等）
         }
         flapping = true;
+        long gen = ++flapGeneration;
         // 1) 全部会话失效：临时节点清空 + watch DELETED
         List<String> paths = new java.util.ArrayList<>(nodes.keySet());
         nodes.clear();
@@ -181,17 +189,36 @@ public final class VirtualRegistry implements VirtualComponent, RegistryContract
                 Map.of("invalidatedNodes", paths.size())));
         // 2) duration 到期自动 clear（§7.2；场景引擎亦可显式 clear）
         if (action.durationMillis() != null && action.durationMillis() > 0) {
-            flapTicker.schedule(() -> clear(action), action.durationMillis(),
+            flapClearFuture = flapTicker().schedule(
+                    () -> clearScheduled(action, gen), action.durationMillis(),
                     TimeUnit.MILLISECONDS);
         }
     }
 
     @Override
-    public void clear(FaultAction action) {
+    public synchronized void clear(FaultAction action) {
+        if (!FaultAction.REGISTRY_FLAP.equals(action.type())) {
+            // 与 inject 对称：其它动作（含生命周期 crash/restart）不得误触发 flap 恢复
+            throw new UnsupportedOperationException("unsupported fault: " + action.type());
+        }
         if (!flapping) {
             return;
         }
+        doClear();
+    }
+
+    /** 定时器回调：仅当仍是同一次 flap（代次未变、未手动清除/重启）才执行自动恢复。 */
+    private synchronized void clearScheduled(FaultAction action, long expectedGeneration) {
+        if (!flapping || expectedGeneration != flapGeneration) {
+            return;
+        }
+        doClear();
+    }
+
+    private void doClear() {
         flapping = false;
+        flapGeneration++;
+        cancelFlapTimer();
         // 3) 端点快照重放：重建系统会话 + 把快照里的端点写回节点表（对 SUT 透明）
         systemSession = openSession("__system__");
         endpointSnapshot.forEach((contract, address) -> {
@@ -199,6 +226,35 @@ public final class VirtualRegistry implements VirtualComponent, RegistryContract
         });
         fire(Event.sim("sim.registry-flap-cleared", id.value(),
                 Map.of("restoredEndpoints", endpointSnapshot.size())));
+    }
+
+    /** 懒建单线程 daemon 定时器：只有真正注入带 duration 的 flap 才创建。 */
+    private ScheduledExecutorService flapTicker() {
+        ScheduledExecutorService t = flapTicker;
+        if (t == null || t.isShutdown()) {
+            t = Executors.newSingleThreadScheduledExecutor(r -> {
+                Thread th = new Thread(r, "duo-registry-flap");
+                th.setDaemon(true);
+                return th;
+            });
+            flapTicker = t;
+        }
+        return t;
+    }
+
+    /** 取消挂起定时任务并关闭定时器线程（clear/stop/restart 后不再占用线程）。 */
+    private void cancelFlapTimer() {
+        ScheduledFuture<?> f = flapClearFuture;
+        flapClearFuture = null;
+        if (f != null) {
+            f.cancel(false);
+        }
+        ScheduledExecutorService t = flapTicker;
+        flapTicker = null;
+        if (t != null) {
+            // 未触发的任务已 cancel；shutdown 让当前（若由它自己触发）跑完自然退出
+            t.shutdown();
+        }
     }
 
     /** flap 是否进行中（测试用）。 */
