@@ -147,19 +147,30 @@ public final class VirtualWorker implements VirtualComponent, WorkerContract,
         try {
             readinessSocket = new ServerSocket();
             readinessSocket.bind(new InetSocketAddress("127.0.0.1", 0));
+            // 发现等待语义（计划 §2/T8）：registry 里等 master 端点
+            String masterAddr = discoverMaster();
+            for (InstanceState inst : instances.values()) {
+                Thread t = Thread.ofVirtual().name(inst.name).start(
+                        () -> runInstance(inst, masterAddr));
+                inst.thread = t;
+            }
+            fire(Event.sim("sim.worker-started", id.value(),
+                    Map.of("instances", count, "heartbeatIntervalMs", heartbeatIntervalMs)));
         } catch (IOException e) {
+            abortStart();
             throw new io.duo.sim.kernel.api.ComponentException(
                     "bind readiness port failed: " + id, e);
+        } catch (RuntimeException e) {
+            // 绑定成功但发现超时/无 registry 绑定等启动失败：必须退回未运行态并释放端口，
+            // 否则 health() 仍报 ok、下次 start() 被 CAS 早退，组件永久停在“假在线但无实例”。
+            abortStart();
+            throw e;
         }
-        // 发现等待语义（计划 §2/T8）：registry 里等 master 端点
-        String masterAddr = discoverMaster();
-        for (InstanceState inst : instances.values()) {
-            Thread t = Thread.ofVirtual().name(inst.name).start(
-                    () -> runInstance(inst, masterAddr));
-            inst.thread = t;
-        }
-        fire(Event.sim("sim.worker-started", id.value(),
-                Map.of("instances", count, "heartbeatIntervalMs", heartbeatIntervalMs)));
+    }
+
+    private void abortStart() {
+        running.set(false);
+        closeReadiness();
     }
 
     private String discoverMaster() {
@@ -468,12 +479,11 @@ public final class VirtualWorker implements VirtualComponent, WorkerContract,
 
     @Override
     public void restart() {
-        // 端点与身份保留（readiness socket 重开随机端口不破坏"身份"），内部状态清空
-        instances.clear();
+        // §7.1 身份保留、内部状态清空：先完整停掉上一代（关连接/readiness、中断并 join 实例
+        // 线程、running 置 false），再按同一 ctx 重建实例并 start。旧实现漏了 stop：running
+        // 仍为 true，start() 的 CAS 直接早退，instances 被清空后连一个实例都不会重拨号。
+        stop(StopMode.GRACEFUL);
         heartbeatSeq.set(0);
-        if (faults != null) {
-            faults.reset();
-        }
         try {
             init(ctx);
         } catch (RuntimeException e) {
@@ -633,9 +643,10 @@ public final class VirtualWorker implements VirtualComponent, WorkerContract,
     @Override
     public List<ExposedEndpoint> endpoints() {
         try {
-            return readinessSocket != null && readinessSocket.isBound()
+            ServerSocket s = readinessSocket;
+            return s != null && s.isBound() && !s.isClosed()
                     ? List.of(ExposedEndpoint.tcp(io.duo.sim.kernel.api.Contract.WORKER,
-                            "127.0.0.1", readinessSocket.getLocalPort()))
+                            "127.0.0.1", s.getLocalPort()))
                     : List.of();
         } catch (RuntimeException e) {
             return List.of();
@@ -662,9 +673,11 @@ public final class VirtualWorker implements VirtualComponent, WorkerContract,
     }
 
     private void closeReadiness() {
-        if (readinessSocket != null && !readinessSocket.isClosed()) {
+        ServerSocket s = readinessSocket;
+        readinessSocket = null;
+        if (s != null && !s.isClosed()) {
             try {
-                readinessSocket.close();
+                s.close();
             } catch (IOException ignored) {
                 // 忽略关闭异常
             }
