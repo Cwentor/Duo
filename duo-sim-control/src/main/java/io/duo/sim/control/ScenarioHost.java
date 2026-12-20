@@ -510,6 +510,14 @@ public final class ScenarioHost implements AutoCloseable {
         return eng == null ? List.of() : eng.events();
     }
 
+    /**
+     * 当前引擎的事件世代（无引擎为 0）：每次 start 创建新事件流后必然变化，
+     * 供 {@link io.duo.sim.control.metrics.MetricsCollector} 识别「事件流已更换」并从下标 0 重新累计。
+     */
+    public synchronized long engineEpoch() {
+        return engine == null ? 0L : engine.epoch();
+    }
+
     /** 断言结果。 */
     public synchronized Map<String, Object> assertions() {
         if (engine == null) {

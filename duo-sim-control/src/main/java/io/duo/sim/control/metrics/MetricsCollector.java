@@ -44,8 +44,12 @@ public final class MetricsCollector {
     private static final int MAX_TYPE_LENGTH = 200;
 
     private final ScenarioHost host;
+    private final java.util.function.LongSupplier epochSource;
+    private final java.util.function.Supplier<List<Event>> eventsSource;
     private final AtomicLong scrapes = new AtomicLong();
 
+    /** 上一次已消费事件流所属的引擎世代（变化即代表换了事件流，游标必须归零）。 */
+    private long lastEpoch = Long.MIN_VALUE;
     /** 已消费到的事件下标（0-based 游标，单调不减）。 */
     private int cursor;
     /** 会话内按类型累计（跨 start/stop 保留，对齐 Prometheus counter 的进程生命周期语义）。 */
@@ -60,7 +64,17 @@ public final class MetricsCollector {
 
     /** @param host 取数宿主（状态与事件增量的来源；只读既有公开 API，§10）。 */
     public MetricsCollector(ScenarioHost host) {
-        this.host = host;
+        this.host = java.util.Objects.requireNonNull(host, "host");
+        this.epochSource = host::engineEpoch;
+        this.eventsSource = host::eventsSnapshot;
+    }
+
+    /** 事件流与世代供应器注入点（包内可见，供单测替换计数路径；host＝null 时仅 summary() 可用）。 */
+    MetricsCollector(java.util.function.LongSupplier epochSource,
+                     java.util.function.Supplier<List<Event>> eventsSource) {
+        this.host = null;
+        this.epochSource = epochSource;
+        this.eventsSource = eventsSource;
     }
 
     /** 渲染 Prometheus 文本格式（`text/plain; version=0.0.4`）。 */
@@ -150,9 +164,17 @@ public final class MetricsCollector {
 
     /** 消费事件流的新增部分（下标游标单调推进，不重复计数）。 */
     private void consumeNewEvents() {
-        List<Event> events = host.eventsSnapshot();
+        long epoch = epochSource.getAsLong();
+        if (epoch != lastEpoch) {
+            // 新一代引擎 = 新事件流：上次 cursor 属于旧流，必须从 0 重新计。
+            // 只靠 `events.size() < cursor` 兜底会漏计：新流事件数 >= 旧 cursor 时，
+            // 前 cursor 条新事件会被误当作「已消费」直接跳过。
+            lastEpoch = epoch;
+            cursor = 0;
+        }
+        List<Event> events = eventsSource.get();
         if (events.size() < cursor) {
-            // 事件流被替换（新一轮 start）：重置游标，旧计数保留（counter 语义）
+            // 防御：同世代事件流被截短（正常只追加；指标应始终单调）
             cursor = 0;
         }
         for (int i = cursor; i < events.size(); i++) {
