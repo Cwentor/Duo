@@ -116,6 +116,25 @@ class ScenarioHostTest {
     }
 
     @Test
+    void engineEpochChangesWhenScenarioRestarts(@TempDir Path tmp) throws Exception {
+        Path f = writeScenario(tmp, FAST_SCENARIO);
+        try (var host = new ScenarioHost()) {
+            assertEquals(0L, host.engineEpoch(), "no engine before first start");
+            host.start(f);
+            long first = host.engineEpoch();
+            assertTrue(first > 0, "running engine must carry a positive epoch");
+            host.awaitFinish(_60S);
+
+            host.start(f);
+            long second = host.engineEpoch();
+            assertTrue(second > first,
+                    "each start creates a fresh event stream with a new epoch, got "
+                            + first + " -> " + second);
+            host.awaitFinish(_60S);
+        }
+    }
+
+    @Test
     void eventsIncrementalCursorDoesNotRepeatOrSkip(@TempDir Path tmp) throws Exception {
         Path f = writeScenario(tmp, FAST_SCENARIO);
         try (var host = new ScenarioHost()) {
