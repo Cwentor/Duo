@@ -2,6 +2,7 @@ package io.duo.sim.components.worker;
 
 import io.duo.sim.components.registry.VirtualRegistry;
 import io.duo.sim.kernel.api.ComponentContext;
+import io.duo.sim.kernel.api.ComponentException;
 import io.duo.sim.kernel.api.ComponentId;
 import io.duo.sim.kernel.api.Contract;
 import io.duo.sim.kernel.api.EndpointShape;
@@ -323,6 +324,42 @@ class VirtualWorkerTest {
         assertTrue(events.stream().anyMatch(e ->
                 e.type().equals("sim.worker-instance-crashed")
                         && e.sourceId().equals("workers-2")));
+    }
+
+    @Test
+    void componentRestartRebuildsAndReconnectsAllInstances() throws Exception {
+        startWorker(2, null, Map.of());
+        assertEquals(2, aliveCount(), "precondition: both instances alive before restart");
+        scheduler.received.clear(); // 只观察重启后重新拨号的握手
+
+        worker.restart();
+
+        int registrations = 0;
+        long deadline = System.currentTimeMillis() + 5_000;
+        while (System.currentTimeMillis() < deadline && registrations < 2) {
+            DuoMessage m = scheduler.received.poll(100, TimeUnit.MILLISECONDS);
+            if (m instanceof RegisterRequest) {
+                registrations++;
+            }
+        }
+        assertEquals(2, registrations, "restart must re-register every instance with scheduler");
+        assertEquals(2, aliveCount(), "restart must bring every instance back online");
+
+        // 重启后的新旧连接不能混用：通过新注册连接派发一个任务必须正常终态
+        scheduler.dispatch("t-restart", "plain-task", 1);
+        TaskStatus terminal = waitForStatus("t-restart", TaskStatus.SUCCESS, 5_000);
+        assertNotNull(terminal, "task dispatched after restart must reach SUCCESS");
+    }
+
+    @Test
+    void failedStartLeavesWorkerNotRunningAndReleasesPort() {
+        VirtualWorker unbound = new VirtualWorker();
+        unbound.init(new ComponentContext(new ComponentId("workers"), Map.of(),
+                SimClock.real(), bus, Map.of(), Map.of()));
+        // 无 registry 绑定 ⇒ discoverMaster 抛 ComponentException
+        assertThrows(ComponentException.class, unbound::start);
+        assertFalse(unbound.health().healthy(), "failed start must not report healthy/running");
+        assertTrue(unbound.endpoints().isEmpty(), "readiness socket must be released on failed start");
     }
 
     // ---- T18：task-kill ----
